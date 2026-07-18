@@ -43,7 +43,7 @@ export function ChatPanel({ onClose }: ChatPanelProps) {
     inputRef.current?.focus();
   }, []);
 
-  const handleSend = (text: string) => {
+  const handleSend = async (text: string) => {
     const trimmed = text.trim();
     if (!trimmed || isTyping) return;
 
@@ -58,17 +58,52 @@ export function ChatPanel({ onClose }: ChatPanelProps) {
     setInput("");
     setIsTyping(true);
 
-    setTimeout(() => {
-      const response = matchResponse(trimmed);
+    const faqAnswer = matchResponse(trimmed);
+    const isFaq = faqList.some((faq) =>
+      faq.keywords.some((keyword) => trimmed.toLowerCase().includes(keyword))
+    );
+
+    if (isFaq) {
+      setTimeout(() => {
+        const botMessage: Message = {
+          id: `bot-${Date.now()}`,
+          text: faqAnswer,
+          sender: "bot",
+          timestamp: new Date(),
+        };
+        setMessages((prev) => [...prev, botMessage]);
+        setIsTyping(false);
+      }, 400);
+      return;
+    }
+
+    try {
+      const response = await fetch("/api/chat", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ message: trimmed }),
+      });
+
+      const data = (await response.json()) as { answer: string; source: string };
+
       const botMessage: Message = {
         id: `bot-${Date.now()}`,
-        text: response,
+        text: data.answer,
         sender: "bot",
         timestamp: new Date(),
       };
       setMessages((prev) => [...prev, botMessage]);
+    } catch {
+      const botMessage: Message = {
+        id: `bot-${Date.now()}`,
+        text: "Sorry, I couldn't reach the assistant right now. Please try again later.",
+        sender: "bot",
+        timestamp: new Date(),
+      };
+      setMessages((prev) => [...prev, botMessage]);
+    } finally {
       setIsTyping(false);
-    }, 800);
+    }
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
