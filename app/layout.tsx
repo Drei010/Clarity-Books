@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 import "./globals.css";
+import { ChatBubble } from "../component/chat-bubble";
 
 export const metadata: Metadata = {
   title: "Clarity Books — Receipt & Tax Assistant",
@@ -7,5 +8,12 @@ export const metadata: Metadata = {
 };
 
 export default function RootLayout({ children }: Readonly<{ children: React.ReactNode }>) {
-  return <html lang="en"><body>{children}</body></html>;
+  return (
+    <html lang="en">
+      <body>
+        {children}
+        <ChatBubble />
+      </body>
+    </html>
+  );
 }
