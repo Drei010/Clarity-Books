@@ -56,7 +56,28 @@ npm run build
 npm start
 ```
 
+## Environment variables
+
+The app uses server-side LLM providers to classify and extract receipt data. Copy `.env.local.example` to `.env.local` and add your keys:
+
+```bash
+cp .env.local.example .env.local
+```
+
+| Variable | Provider | Purpose |
+| --- | --- | --- |
+| `GEMINI_API_KEY` | Google Gemini | `gemini-2.5-flash` vision analysis |
+| `OPENAI_API_KEY` | OpenAI | `gpt-4o-mini` vision analysis |
+| `GROQ_API_KEY` | Groq | Llama 4 vision analysis |
+
+API keys are read only on the server and never reach the browser.
+
+### Deploying to Vercel
+
+Add the same environment variables in your Vercel project settings under **Settings → Environment Variables**.
+
 ## Notes
 
 - The app uses `page.tsx`, `layout.tsx`, and `globals.css` in the project root.
+- Receipt images are analyzed server-side by a chain of vision LLMs (Gemini → OpenAI → Groq). If all providers fail, the app falls back to client-side tesseract.js OCR.
 - If `npm run dev` fails, ensure `package.json` includes the Next.js scripts above and that dependencies are installed.

@@ -1,6 +1,6 @@
 "use client";
 
-import { ChangeEvent, useMemo, useState } from "react";
+import { ChangeEvent, useEffect, useMemo, useState } from "react";
 
 type Kind = "Sale" | "Expense";
 type Receipt = {
@@ -23,7 +23,7 @@ const money = (value: number) =>
     minimumFractionDigits: 2,
   }).format(value || 0);
 
-function inferReceipt(file: File, id: number, kind: Kind): Receipt {
+function inferReceipt(file: File, id: number): Receipt {
   const name = file.name.replace(/\.[^/.]+$/, "");
   const dateMatch = name.match(/(20\d{2})[-_](\d{1,2})[-_](\d{1,2})/);
   const nameWithoutDate = dateMatch ? name.replace(dateMatch[0], "") : name;
@@ -40,7 +40,7 @@ function inferReceipt(file: File, id: number, kind: Kind): Receipt {
       ? `${dateMatch[1]}-${dateMatch[2].padStart(2, "0")}-${dateMatch[3].padStart(2, "0")}`
       : new Date().toISOString().slice(0, 10),
     merchant: name.replace(/[_-]+/g, " ").replace(/\b(vat|sale|expense)\b/gi, "").trim() || "Unidentified receipt",
-    kind,
+    kind: "Expense",
     amount,
     vat: hasVat ? Number((amount - amount / 1.12).toFixed(2)) : 0,
     status: "Scanning",
@@ -76,7 +76,26 @@ function parseOcrText(text: string) {
     line.length >= 3 && line.length <= 55 && /[A-Za-z]{3}/.test(line)
     && !/\b(receipt|invoice|official|date|tin|vat|total)\b/i.test(line)
   ) ?? "";
-  return { amount, vat, date, merchant };
+  const saleSignals = /\b(sales?\s*invoice|official\s*receipt|cash\s*sales?\s*invoice|charge\s*invoice|service\s*invoice|billing\s*statement|statement\s*of\s*account|sold\s*to|bill\s*to|received\s*from|customer'?s?\s*(?:name|tin))\b/i;
+  const expenseSignals = /\b(thank you for your purchase|thank you for shopping|cash\s*tendered|amount\s*tendered|change\s*due|cashier|terminal|store\s*#|no\.?\s*of\s*items|reg(?:ister)?\s*#|pos\b)\b/i;
+  const hasSale = saleSignals.test(normalized);
+  const hasExpense = expenseSignals.test(normalized);
+  // Default to Expense (most common), but flip to Sale when sale-only signals appear.
+  const kind: "Sale" | "Expense" = hasSale && !hasExpense ? "Sale" : "Expense";
+  return { amount, vat, date, merchant, kind };
+}
+
+function readFileAsBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = reader.result as string;
+      // Strip the data URL prefix and return only the base64 payload.
+      resolve(result.split(",")[1] ?? "");
+    };
+    reader.onerror = reject;
+    reader.readAsDataURL(file);
+  });
 }
 
 export default function Home() {
@@ -85,6 +104,16 @@ export default function Home() {
   const [taxType, setTaxType] = useState("percentage");
   const [rate, setRate] = useState(3);
   const [active, setActive] = useState<"receipts" | "ledger" | "tax">("receipts");
+  const [preview, setPreview] = useState<{ src: string; name: string } | null>(null);
+
+  useEffect(() => {
+    if (!preview) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setPreview(null);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [preview]);
 
   const totals = useMemo(() => {
     const sales = receipts.filter((r) => r.kind === "Sale").reduce((s, r) => s + Number(r.amount), 0);
@@ -103,12 +132,10 @@ export default function Home() {
   const incompleteCount = receipts.filter((receipt) => !Number.isFinite(receipt.amount) || receipt.amount <= 0).length;
   const readyForTax = receipts.length > 0 && incompleteCount === 0;
 
-  const handleFiles = async (event: ChangeEvent<HTMLInputElement>, kind: Kind) => {
-    const files = Array.from(event.target.files || []);
-    const additions = files.map((file, index) => inferReceipt(file, Date.now() + index, kind));
-    setReceipts((current) => [...current, ...additions]);
-    event.target.value = "";
-    if (!files.length) return;
+  const updateRow = (id: number, field: keyof Receipt, value: string | number) =>
+    setReceipts((items) => items.map((r) => (r.id === id ? { ...r, [field]: value } : r)));
+
+  const runTesseractFallback = async (files: File[], additions: Receipt[]) => {
     let worker: Awaited<ReturnType<typeof import("tesseract.js")["createWorker"]>> | undefined;
     try {
       const { createWorker } = await import("tesseract.js");
@@ -116,7 +143,7 @@ export default function Home() {
         logger: (message) => {
           if (message.status !== "recognizing text") return;
           const active = additions.find((receipt) => receipt.status === "Scanning");
-          if (active) update(active.id, "progress", Math.round(message.progress * 100));
+          if (active) updateRow(active.id, "progress", Math.round(message.progress * 100));
         },
       });
       await worker.loadLanguage("eng");
@@ -132,24 +159,79 @@ export default function Home() {
             vat: parsed.vat || item.vat,
             date: parsed.date || item.date,
             merchant: parsed.merchant || item.merchant,
+            kind: parsed.kind,
             status: "Review",
             progress: 100,
           } : item));
-          receipt.status = "Review";
         } catch {
-          update(receipt.id, "status", "OCR failed");
-          receipt.status = "OCR failed";
+          updateRow(receipt.id, "status", "OCR failed");
         }
       }
     } catch {
-      additions.forEach((receipt) => update(receipt.id, "status", "OCR failed"));
+      additions.forEach((receipt) => updateRow(receipt.id, "status", "OCR failed"));
     } finally {
       await worker?.terminate();
     }
   };
 
-  const update = (id: number, field: keyof Receipt, value: string | number) =>
-    setReceipts((items) => items.map((r) => (r.id === id ? { ...r, [field]: value } : r)));
+  const handleFiles = async (event: ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(event.target.files || []);
+    event.target.value = "";
+    if (!files.length) return;
+
+    const additions = files.map((file, index) => inferReceipt(file, Date.now() + index));
+    setReceipts((current) => [...current, ...additions]);
+
+    const failedFiles: File[] = [];
+    const failedAdditions: Receipt[] = [];
+
+    for (let index = 0; index < files.length; index += 1) {
+      const file = files[index];
+      const receipt = additions[index];
+
+      try {
+        const imageBase64 = await readFileAsBase64(file);
+        const mimeType = file.type || "image/jpeg";
+        const response = await fetch("/api/analyze", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ imageBase64, mimeType }),
+        });
+
+        if (!response.ok) {
+          throw new Error(`API failed: ${response.status}`);
+        }
+
+        const data = (await response.json()) as {
+          kind?: string;
+          merchant?: string;
+          date?: string;
+          amount?: number;
+          vat?: number;
+          provider?: string;
+        };
+
+        const kind: Kind = data.kind === "Sale" ? "Sale" : "Expense";
+        setReceipts((items) => items.map((item) => item.id === receipt.id ? {
+          ...item,
+          kind,
+          merchant: data.merchant || item.merchant,
+          date: data.date || item.date,
+          amount: typeof data.amount === "number" ? Math.max(0, data.amount) : item.amount,
+          vat: typeof data.vat === "number" ? Math.max(0, data.vat) : item.vat,
+          status: "Review",
+          progress: 100,
+        } : item));
+      } catch {
+        failedFiles.push(file);
+        failedAdditions.push(receipt);
+      }
+    }
+
+    if (failedFiles.length > 0) {
+      await runTesseractFallback(failedFiles, failedAdditions);
+    }
+  };
 
   const downloadCsv = () => {
     const rows = [
@@ -195,24 +277,15 @@ export default function Home() {
       {active === "receipts" && (
         <section className="workspace">
           <div className="panel uploadPanel">
-            <div className="panelTitle"><div><p className="eyebrow">STEP 1</p><h2>Add receipt photos by type</h2><p>Choose the correct box so every receipt starts in the right category.</p></div><span className="pill">JPG · PNG · WEBP</span></div>
-            <div className="uploadChoices">
-              <label className="dropzone salesDrop">
-                <input type="file" accept="image/*" multiple onChange={(event) => handleFiles(event, "Sale")} />
-                <span className="uploadIcon">＋</span>
-                <strong>Upload sales receipts</strong>
-                <small>Customer receipts and sales invoices</small>
-                <b>Classified as SALE</b>
-              </label>
-              <label className="dropzone expenseDrop">
-                <input type="file" accept="image/*" multiple onChange={(event) => handleFiles(event, "Expense")} />
-                <span className="uploadIcon">−</span>
-                <strong>Upload expense receipts</strong>
-                <small>Supplier bills and business purchases</small>
-                <b>Classified as EXPENSE</b>
-              </label>
-            </div>
-            <div className="hint"><b>Photo tips</b><span>Use a sharp, well-lit image with the full receipt visible. OCR runs privately in your browser; always review highlighted values.</span></div>
+            <div className="panelTitle"><div><p className="eyebrow">STEP 1</p><h2>Upload receipts</h2><p>Drop receipt photos and the app will auto-classify them as Sale or Expense.</p></div><span className="pill">JPG · PNG · WEBP</span></div>
+            <label className="dropzone singleDrop">
+              <input type="file" accept="image/*" multiple onChange={handleFiles} />
+              <span className="uploadIcon">＋</span>
+              <strong>Upload receipts</strong>
+              <small>Sales invoices, customer receipts, supplier bills, and business purchases</small>
+              <b>AUTO-CLASSIFIED AS SALE OR EXPENSE</b>
+            </label>
+            <div className="hint"><b>Photo tips</b><span>Use a sharp, well-lit image with the full receipt visible. Analysis runs server-side first; tesseract.js is used as a private browser fallback.</span></div>
           </div>
           <aside className="panel summary">
             <p className="eyebrow">QUARTER AT A GLANCE</p>
@@ -238,13 +311,13 @@ export default function Home() {
                 <thead><tr><th>Receipt</th><th>Date</th><th>Merchant / customer</th><th>Type</th><th>Gross amount</th><th>VAT</th><th>Status</th></tr></thead>
                 <tbody>{receipts.map((r) => (
                   <tr key={r.id}>
-                    <td><img src={r.preview} alt="" /><small>{r.fileName}</small></td>
-                    <td><input type="date" value={r.date} onChange={(e) => update(r.id, "date", e.target.value)} /></td>
-                    <td><input value={r.merchant} onChange={(e) => update(r.id, "merchant", e.target.value)} /></td>
-                    <td><select value={r.kind} onChange={(e) => update(r.id, "kind", e.target.value)}><option>Sale</option><option>Expense</option></select></td>
-                    <td><input className={!r.amount ? "needsReview" : ""} type="number" min="0" step=".01" value={r.amount || ""} placeholder="Required" onChange={(e) => update(r.id, "amount", Number(e.target.value))} /></td>
-                    <td><input type="number" min="0" step=".01" value={r.vat || ""} placeholder="0.00" onChange={(e) => update(r.id, "vat", Number(e.target.value))} /></td>
-                    <td><button disabled={r.status === "Scanning"} className={`status ${r.status === "Verified" ? "verified" : ""} ${r.status === "Scanning" ? "scanning" : ""}`} onClick={() => update(r.id, "status", r.status === "Review" || r.status === "OCR failed" ? "Verified" : "Review")}>{r.status === "Scanning" ? `Scanning ${r.progress}%` : r.status}</button></td>
+                    <td><button type="button" className="thumbBtn" onClick={() => setPreview({ src: r.preview, name: r.fileName })} aria-label={`Preview ${r.fileName}`}><img src={r.preview} alt="" /><span className="thumbZoom">⤢</span></button><small>{r.fileName}</small></td>
+                    <td><input type="date" value={r.date} onChange={(e) => updateRow(r.id, "date", e.target.value)} /></td>
+                    <td><input value={r.merchant} onChange={(e) => updateRow(r.id, "merchant", e.target.value)} /></td>
+                    <td><select value={r.kind} onChange={(e) => updateRow(r.id, "kind", e.target.value)}><option>Sale</option><option>Expense</option></select></td>
+                    <td><input className={!r.amount ? "needsReview" : ""} type="number" min="0" step=".01" value={r.amount || ""} placeholder="Required" onChange={(e) => updateRow(r.id, "amount", Number(e.target.value))} /></td>
+                    <td><input type="number" min="0" step=".01" value={r.vat || ""} placeholder="0.00" onChange={(e) => updateRow(r.id, "vat", Number(e.target.value))} /></td>
+                    <td><button disabled={r.status === "Scanning"} className={`status ${r.status === "Verified" ? "verified" : ""} ${r.status === "Scanning" ? "scanning" : ""}`} onClick={() => updateRow(r.id, "status", r.status === "Review" || r.status === "OCR failed" ? "Verified" : "Review")}>{r.status === "Scanning" ? `Scanning ${r.progress}%` : r.status}</button></td>
                   </tr>
                 ))}</tbody>
               </table>
@@ -284,6 +357,17 @@ export default function Home() {
             <div className="formActions"><button className="outline" onClick={() => setActive("ledger")}>← Review ledger</button><button className="primary" onClick={() => window.print()}>Print draft worksheet</button></div>
           </div>
         </section>
+      )}
+      {preview && (
+        <div className="previewOverlay" role="dialog" aria-modal="true" onClick={() => setPreview(null)}>
+          <div className="previewBox" onClick={(event) => event.stopPropagation()}>
+            <div className="previewHead">
+              <span title={preview.name}>{preview.name}</span>
+              <button className="previewClose" onClick={() => setPreview(null)} aria-label="Close preview">×</button>
+            </div>
+            <div className="previewImage"><img src={preview.src} alt={preview.name} /></div>
+          </div>
+        </div>
       )}
     </main>
   );
